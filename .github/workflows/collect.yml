@@ -1,0 +1,38 @@
+name: collect
+on:
+  schedule:
+    - cron: '17 3,15 * * *'
+  workflow_dispatch:
+concurrency:
+  group: collect
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  collect:
+    strategy:
+      fail-fast: false
+      matrix:
+        region: [oc1, kr, euw1, na1]   # each belongs to another group of Riot's servers, so the limits do not add up
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install numpy
+      - name: Get the totals so far
+        run: mkdir -p totals && gh release download totals --dir totals --pattern '*-${{ matrix.region }}.npz' || echo "none yet"
+      - name: Count games
+        run: python collect.py ${{ matrix.region }} --hours 5.4
+        env:
+          RIOT_KEY: ${{ secrets.RIOT_KEY }}
+      - name: Keep the totals
+        if: always()
+        run: |
+          gh release view totals >/dev/null 2>&1 || gh release create totals --title "Totals" --notes "Counts per champion, role, rank and region. No player data." --latest=false || true
+          for f in totals/*-${{ matrix.region }}.npz; do [ -f "$f" ] && gh release upload totals "$f" --clobber; done
