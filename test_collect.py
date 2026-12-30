@@ -30,4 +30,5 @@ r = go(); y = np.load(d + '/16.24-oc1.npz'); ok('second run goes on from the fir
 F.IDS.insert(3, 60); r = go(); y2 = np.load(d + '/16.24-oc1.npz'); i, j = y['ids'].tolist().index(157), y2['ids'].tolist().index(157)
 ok('a new champion does not mix up the others', (y2['base'][:, :, j, 0] >= y['base'][:, :, i, 0]).all() and len(y2['ids']) == len(y['ids']) + 1, (r.stdout + r.stderr)[-300:])
 r = go(RIOT_KEY='RGAPI-secret-wrong'); ok('a wrong key: says so and does not print it', r.returncode != 0 and 'RIOT_KEY' in r.stderr and 'secret-wrong' not in r.stdout + r.stderr, r.stderr[-300:])
+r = go(RIOT_KEY='* RGAPI-test\n'); ok('a key pasted with a bullet in front still works', r.returncode == 0, r.stderr[-200:])
 print('   file size', os.path.getsize(d + '/16.24-oc1.npz'))

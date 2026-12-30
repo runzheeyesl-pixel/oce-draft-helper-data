@@ -6,7 +6,7 @@ What is kept, per patch and region: games and wins per rank, role and champion; 
 finished items per champion and role; and, for one game in five, gold at 15 minutes per role and champion. The ids of counted games are
 kept so that none is counted twice. Player ids are used to find games and are never written to disk.
 """
-import argparse, collections, json, os, random, sys, time, urllib.error, urllib.request
+import argparse, collections, json, os, random, re, sys, time, urllib.error, urllib.request
 import numpy as np
 
 CLUSTER = dict(oc1='sea', sg2='sea', tw2='sea', vn2='sea', kr='asia', jp1='asia', na1='americas', br1='americas', la1='americas', la2='americas',
@@ -209,9 +209,10 @@ def main():
     a.add_argument('--hours', type=float, default=5.5)
     a.add_argument('--out', default='totals')
     o = a.parse_args()
-    key = os.environ.get('RIOT_KEY', '').strip()
+    key = re.search(r'RGAPI-[\w-]+', os.environ.get('RIOT_KEY', ''))  # whatever was pasted around it
     if not key:
-        sys.exit('RIOT_KEY is not set.')
+        sys.exit('RIOT_KEY is not set, or holds no key.')
+    key = key[0]
     dd = os.environ.get('DDRAGON', 'https://ddragon.leagueoflegends.com')
     read = lambda u: json.load(urllib.request.urlopen(u, timeout=30))
     version = read(dd + '/api/versions.json')[0]
