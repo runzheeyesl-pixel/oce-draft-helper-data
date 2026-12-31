@@ -1,10 +1,12 @@
-"""Counts ranked solo games from Riot's official API for one region, and keeps totals only.
+"""Counts ranked solo games from Riot's official API for one region. Keeps champions and results, never players.
 
 python collect.py oc1 --hours 5.5        the key is read from the environment variable RIOT_KEY
 
 What is kept, per patch and region: games and wins per rank, role and champion; per pair of champions (opponents and team-mates);
-finished items per champion and role; and, for one game in five, gold at 15 minutes per role and champion. The ids of counted games are
-kept so that none is counted twice. Player ids are used to find games and are never written to disk.
+finished items per champion and role; damage, healing and control per champion and role; and gold at 15 minutes. Each game also leaves one
+line without its number: rank, winner, length, the ten champions. One game in five leaves a longer line: gold leads and deaths by 15 minutes,
+and the order of finished items. The numbers of counted games are kept apart, sorted, so that none is counted twice. Player ids are used to
+find games and are never written to disk.
 """
 import argparse, collections, json, os, random, re, sys, time, urllib.error, urllib.request
 import numpy as np
@@ -13,6 +15,8 @@ CLUSTER = dict(oc1='sea', sg2='sea', tw2='sea', vn2='sea', kr='asia', jp1='asia'
                euw1='europe', eun1='europe', tr1='europe', me1='europe', ru='europe')
 TIERS = ['IRON', 'BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'EMERALD', 'DIAMOND', 'MASTER']  # the last one holds Master and above
 ROLES = dict(TOP=0, JUNGLE=1, MIDDLE=2, BOTTOM=3, UTILITY=4)
+KIT = ['magicDamageDealtToChampions', 'physicalDamageDealtToChampions', 'trueDamageDealtToChampions', 'totalHealsOnTeammates',
+       'totalDamageShieldedOnTeammates', 'timeCCingOthers', 'totalHeal', 'damageSelfMitigated', 'totalDamageTaken']
 HOST = os.environ.get('RIOT_HOST', 'https://{}.api.riotgames.com')
 
 
@@ -65,14 +69,19 @@ class Api:
 
 
 class Totals:
-    def __init__(self, ids):
-        self.ids, self.at = list(ids), {c: i for i, c in enumerate(ids)}
+    def __init__(self, ids, finished=(), boots=()):
+        self.ids, self.at, self.finished, self.boots = list(ids), {c: i for i, c in enumerate(ids)}, set(finished), set(boots)
         n = len(self.ids)
         self.base = np.zeros((8, 5, n, 2), np.int32)       # rank, role, champion: games, wins
         self.vs = np.zeros((5, 5, n, n, 2), np.int32)      # role and champion on the winning-count side, then the opponent's
         self.duo = np.zeros((5, 5, n, n, 2), np.int32)     # role a < role b on the same team
         self.item = collections.Counter()                  # (role, champion, item, won)
         self.gold = np.zeros((5, n, 3))                    # role, champion: games, sum and sum of squares of the lead at 15 minutes
+        self.kit = np.zeros((5, n, 2 + len(KIT)))          # role, champion: games, minutes, then the sums named in KIT
+        self.row = []                                      # a game: rank, blue won, minutes, ten champions (blue top to support, then red)
+        self.early = []                                    # rank, blue won, ten champions, blue's five leads at 15, ten times deaths, ten times ganked
+        self.build = []                                    # the same games: for each of the ten, boots and up to six finished items in order
+        self.habit = []                                    # does it matter how often one plays? see habits()
         self.seen, self.games = set(), 0
 
     def add(self, match, tier):
@@ -82,51 +91,106 @@ class Totals:
             r, c = ROLES.get(p.get('teamPosition')), self.at.get(p['championId'])
             if r is None or c is None or p['teamId'] not in side or side[p['teamId']][r]:
                 return False
-            side[p['teamId']][r] = (c + 1, bool(p['win']), [p.get(f'item{i}', 0) for i in range(6)])
+            side[p['teamId']][r] = (c + 1, bool(p['win']), [p.get(f'item{i}', 0) for i in range(6)], p)
         if not all(all(s) for s in side.values()):
             return False
-        A, B = side[100], side[200]
+        A, B, minutes = side[100], side[200], match['info'].get('gameDuration', 0) / 60
         for us, them in ((A, B), (B, A)):
-            for r, (c, won, items) in enumerate(us):
+            for r, (c, won, items, p) in enumerate(us):
                 self.base[tier, r, c - 1] += (1, won)
+                self.kit[r, c - 1] += [1, minutes] + [p.get(k) or 0 for k in KIT]
                 for i in {x for x in items if x}:
                     self.item[r, self.ids[c - 1], i, won] += 1
-                for q, (d, _, _) in enumerate(them):
+                for q, (d, *_) in enumerate(them):
                     self.vs[r, q, c - 1, d - 1] += (1, won)
                 for q in range(r + 1, 5):
                     self.duo[r, q, c - 1, us[q][0] - 1] += (1, won)
         self.games += 1
+        self.row.append([tier, A[0][1], min(250, round(minutes))] + [x[0] - 1 for x in A + B])
         return True
 
-    def lead(self, match, timeline):
-        """Gold lead over the player in the same role at 15 minutes."""
-        F = timeline['info']['frames']
+    def early_game(self, match, timeline, tier):
+        """Gold leads over the player in the same role at 15 minutes, deaths before that, and what was finished in which order."""
+        F, P = timeline['info']['frames'], match['info']['participants']
         if len(F) < 16:
             return
-        g = {int(k): v['totalGold'] for k, v in F[15]['participantFrames'].items()}
-        by = {(p['teamId'], ROLES[p['teamPosition']]): (self.at[p['championId']], g[p['participantId']]) for p in match['info']['participants']}
+        seat = {p['participantId']: (p['teamId'] == 200) * 5 + ROLES[p['teamPosition']] for p in P}  # 0-4 blue, 5-9 red
+        champ, gold = [0] * 10, [0] * 10
+        for p in P:
+            champ[seat[p['participantId']]] = self.at[p['championId']]
+        for k, v in F[15]['participantFrames'].items():
+            gold[seat[int(k)]] = v['totalGold']
+        dead, ganked, bag, shoe = [0] * 10, [0] * 10, [[] for _ in range(10)], [0] * 10
+        for e in (e for f in F for e in f.get('events') or []):
+            kind = e.get('type')
+            if kind == 'CHAMPION_KILL' and e['timestamp'] < 900000 and e.get('victimId') in seat:
+                v = seat[e['victimId']]
+                dead[v] += 1
+                ganked[v] += (6 if v < 5 else 1) in [seat.get(q) for q in [e.get('killerId'), *(e.get('assistingParticipantIds') or [])]]
+            elif kind == 'ITEM_PURCHASED' and e.get('participantId') in seat:
+                s, i = seat[e['participantId']], e['itemId']
+                if i in self.boots:
+                    shoe[s] = shoe[s] or i
+                elif i in self.finished:
+                    bag[s].append(i)
+            elif kind == 'ITEM_UNDO' and e.get('beforeId') and e.get('participantId') in seat:
+                s, i = seat[e['participantId']], e['beforeId']
+                if i in bag[s]:
+                    del bag[s][len(bag[s]) - 1 - bag[s][::-1].index(i)]
+                elif i == shoe[s]:
+                    shoe[s] = 0
         for r in range(5):
-            (a, x), (b, y) = by[100, r], by[200, r]
-            self.gold[r, a] += (1, x - y, (x - y) ** 2)
-            self.gold[r, b] += (1, y - x, (x - y) ** 2)
+            x = gold[r] - gold[5 + r]
+            self.gold[r, champ[r]] += (1, x, x * x)
+            self.gold[r, champ[5 + r]] += (1, -x, x * x)
+        blue = next(bool(p['win']) for p in P if p['teamId'] == 100)
+        self.early.append([tier, blue] + champ + [max(-32000, min(32000, gold[r] - gold[5 + r])) for r in range(5)] + dead + ganked)
+        self.build.append([[shoe[s]] + (bag[s] + [0] * 6)[:6] for s in range(10)])
+
+    def habits(self, chain, tier):
+        """chain: one player's ranked games in a row, newest first: (start, end, won, champion) in ms, None where one is missing. Each game leaves
+        one line without the player: rank, won, hours since the game before, which game of the sitting it was, how many of the 15 games before
+        were on this champion, how many games in the 7 days before, and the run of wins (+) or losses (-) before it. -1 = not known (run: 99)."""
+        part = []
+        for x in chain + [None]:
+            if x:
+                part.append(x)
+                continue
+            for j in range(len(part) - 1):
+                start, _, won, champ = part[j]
+                old = part[j + 1:]
+                gap = [(a[0] - b[1]) / 3.6e6 for a, b in zip(part[j:], old)]
+                sit = next((i + 1 for i, g in enumerate(gap) if g >= 1), -1)
+                week = sum(o[0] > start - 7 * 864e5 for o in old) if old[-1][0] <= start - 7 * 864e5 else -1
+                run = next((i for i, o in enumerate(old) if o[2] != old[0][2]), None)
+                self.habit.append([tier, won, max(0, min(999, round(gap[0]))), min(sit, 20), sum(o[3] == champ for o in old[:15]) if len(old) >= 15 else -1,
+                                   week, 99 if run is None else run if old[0][2] else -run])
+            part = []
 
     def save(self, path):
         K = list(self.item)
         tmp = path + '.tmp.npz'
-        np.savez_compressed(tmp, ids=np.array(self.ids), base=self.base, vs=self.vs, duo=self.duo, gold=self.gold, games=self.games,
+        np.savez_compressed(tmp, ids=np.array(self.ids), base=self.base, vs=self.vs, duo=self.duo, gold=self.gold, games=self.games, kit=self.kit,
+                            row=np.array(self.row, np.int16).reshape(-1, 13), early=np.array(self.early, np.int16).reshape(-1, 37),
+                            build=np.array(self.build, np.int32).reshape(-1, 10, 7), habit=np.array(self.habit, np.int16).reshape(-1, 7),
                             item_k=np.array(K, np.int32).reshape(-1, 4), item_n=np.array([self.item[k] for k in K], np.int64), seen=np.array(sorted(self.seen), np.int64))
         os.replace(tmp, path)
 
     @classmethod
-    def load(cls, path, ids):
+    def load(cls, path, ids, *shop):
         z = np.load(path)
-        old, t = z['ids'].tolist(), cls(ids)
+        old, t = z['ids'].tolist(), cls(ids, *shop)
         if [i for i in old if i not in t.at]:
             raise ValueError('a champion id has gone')
         m = np.array([t.at[i] for i in old])  # a new champion shifts the places
         t.base[:, :, m], t.gold[:, m] = z['base'], z['gold']
         t.vs[:, :, m[:, None], m], t.duo[:, :, m[:, None], m] = z['vs'], z['duo']
         t.item.update({(int(a), int(b), int(c), bool(d)): int(n) for (a, b, c, d), n in zip(z['item_k'], z['item_n'])})
+        if 'row' in z.files:  # files from before this was kept do not have it
+            t.kit[:, m] = z['kit']
+            row, early = z['row'], z['early']
+            row[:, 3:], early[:, 2:12] = m[row[:, 3:]], m[early[:, 2:12]]
+            t.row, t.early, t.build, t.habit = row.tolist(), early.tolist(), z['build'].tolist(), z['habit'].tolist()
         t.seen, t.games = set(z['seen'].tolist()), int(z['games'])
         return t
 
@@ -155,47 +219,75 @@ players.pages = {}
 
 
 def run(api, region, totals, patch, since, path, rng, save_every=900, log=print):
-    cluster, queue, last, miss = CLUSTER[region], {t: [] for t in range(8)}, api.now(), 0
+    cluster, queue, last = CLUSTER[region], {t: [] for t in range(8)}, api.now()
+    now_at, empty, dry, rest = tuple(map(int, patch.split('.'))), [0] * 8, [0] * 8, [0.] * 8
+
+    def pause(t):  # nobody there (a new season), or every game of theirs is counted: ask again in an hour, stop if that is so in all ranks
+        empty[t], dry[t], queue[t], rest[t] = 0, 0, [], api.now() + 3600
+        log(f'{region}: nothing new in {TIERS[t]}, back in an hour')
+
     try:
         while True:
-            seen_by_tier = totals.base[:, :, :, 0].sum((1, 2))
-            t = int(min(range(8), key=lambda i: seen_by_tier[i] + rng.random()))  # the rank with the fewest games is next
+            open_ = [t for t in range(8) if rest[t] <= api.now()]
+            if not open_:
+                break
+            n = totals.base[:, :, :, 0].sum((1, 2))
+            t = min(open_, key=lambda i: n[i] + rng.random())  # the rank with the fewest games is next
             if not queue[t]:
                 queue[t] = players(api, region, t, rng)[:60]
                 if not queue[t]:
-                    seen_by_tier[t] += 10 ** 9
-                    miss += 1
-                    if miss > 40:
-                        break
+                    empty[t] += 1
+                    if empty[t] >= 8:
+                        pause(t)
                     continue
+                empty[t] = 0
+            who, chain = queue[t].pop(), []
             try:
-                L = api.get(cluster, f'/lol/match/v5/matches/by-puuid/{queue[t].pop()}/ids?queue=420&startTime={since}&count=40')
+                L = api.get(cluster, f'/lol/match/v5/matches/by-puuid/{who}/ids?queue=420&startTime={since}&count=40')
             except Gone:
                 continue
-            for m in L:
+            new = 0
+            for m in L:  # newest first
                 if not m.startswith(region.upper() + '_'):
                     continue
                 k = int(m.split('_')[1])
                 if k in totals.seen:
+                    chain.append(None)
                     continue
                 totals.seen.add(k)
                 try:
                     g = api.get(cluster, f'/lol/match/v5/matches/{m}')
                 except Gone:
+                    chain.append(None)
                     continue
                 i = g['info']
-                if i.get('queueId') != 420 or i.get('gameDuration', 0) < 300 or not i.get('gameVersion', '').startswith(patch + '.'):
+                me = next((p for p in i['participants'] if p.get('puuid') == who), None)
+                if me and i.get('gameDuration', 0) >= 300:
+                    at = i.get('gameStartTimestamp') or i.get('gameCreation') or 0
+                    chain.append((at, i.get('gameEndTimestamp') or at + 1000 * i['gameDuration'], bool(me['win']), me['championId']))
+                try:
+                    v = tuple(map(int, i.get('gameVersion', '').split('.')[:2]))
+                except ValueError:
                     continue
-                if totals.add(g, t) and k % 5 == 0:
-                    try:
-                        totals.lead(g, api.get(cluster, f'/lol/match/v5/matches/{m}/timeline'))
-                    except (Gone, KeyError):
-                        pass
-                miss = 0
+                if v < now_at:
+                    break  # all that follow are older still
+                if v > now_at or i.get('queueId') != 420 or i.get('gameDuration', 0) < 300:
+                    continue
+                if totals.add(g, t):
+                    new += 1
+                    if k % 5 == 0:
+                        try:
+                            totals.early_game(g, api.get(cluster, f'/lol/match/v5/matches/{m}/timeline'), t)
+                        except (Gone, KeyError):
+                            pass
                 if api.now() - last > save_every:
                     totals.save(path)
                     last = api.now()
                     log(f'{region}: {totals.games} games, {api.calls} questions')
+            totals.habits(chain, t)
+            dry[t] = 0 if new else dry[t] + 1
+            if dry[t] >= 25:
+                pause(t)
     except TimeoutError:
         pass
     finally:
@@ -220,8 +312,14 @@ def main():
     patch = '.'.join(version.split('.')[:2])
     os.makedirs(o.out, exist_ok=True)
     path = f'{o.out}/{patch}-{o.region}.npz'
-    totals = Totals.load(path, ids) if os.path.exists(path) else Totals(ids)
-    run(Api(key, time.time() + o.hours * 3600), o.region, totals, patch, int(time.time()) - 15 * 86400, path, random.Random())
+    shop = [set(), set()]  # finished items, finished boots
+    for i, x in read(f'{dd}/cdn/{version}/data/en_US/item.json')['data'].items():
+        if x['gold']['purchasable'] and x.get('inStore') is not False and x.get('maps', {}).get('11') and int(i) < 10000:
+            shoe = 'Boots' in x.get('tags', [])
+            if x['gold']['total'] >= (900 if shoe else 2000):
+                shop[shoe].add(int(i))
+    totals = Totals.load(path, ids, *shop) if os.path.exists(path) else Totals(ids, *shop)
+    run(Api(key, time.time() + o.hours * 3600), o.region, totals, patch, int(time.time()) - 30 * 86400, path, random.Random())
 
 
 if __name__ == '__main__':
