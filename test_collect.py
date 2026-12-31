@@ -23,7 +23,7 @@ ok('champion totals match', sum(abs(got[k] - want[k]) for k in set(got) | set(wa
 V = z['vs'][..., 0]; ok('pair totals match', sum(abs(int(V[k[0], k[1], ids.index(k[2]), ids.index(k[3])]) - n) for k, n in vs.items()) <= 50)
 g = ids.index(86); ok('the stronger champion wins more', b[:, g, 1].sum() / b[:, g, 0].sum() > .55, b[:, g].sum(0))
 ok('each rank gets its share', z['base'][..., 0].sum((1, 2)).min() > .7 * z['base'][..., 0].sum((1, 2)).mean(), z['base'][..., 0].sum((1, 2)))
-ok('no player id on disk', not any(x in open(d + '/16.24-oc1.npz', 'rb').read() for x in (b'puuid', b'p1-', b'top1')) and set(z.files) == {'ids', 'base', 'vs', 'duo', 'gold', 'games', 'kit', 'row', 'early', 'build', 'habit', 'item_k', 'item_n', 'seen'})
+ok('no player id on disk', not any(x in open(d + '/16.24-oc1.npz', 'rb').read() for x in (b'puuid', b'p1-', b'top1')) and set(z.files) == {'ids', 'base', 'vs', 'duo', 'gold', 'games', 'kit', 'row', 'early', 'build', 'habit', 'flow', 'item_k', 'item_n', 'seen'})
 ok('gold at 15 counted', z['gold'][..., 0].sum() > 0 and abs(z['gold'][..., 1].sum()) < 1e-6)
 # the lines kept per game
 R, Y, W = z['row'], z['early'], z['build']
@@ -39,6 +39,21 @@ for n in good:
         want[(g[0], *g[1:], *[-50 * k] * 5, *[int(i == v - 1) for i in range(10)], *[int(i == v - 1 and (n % 2 or v in (2, 7))) for i in range(10)], *sum([[3006, 6655, 3157, 3031, 0, 0, 0] if i == s - 1 else [0] * 7 for i in range(10)], []))] += 1
 have = collections.Counter(tuple(a[1:]) + tuple(b) for a, b in zip(Y.tolist(), W.reshape(-1, 70).tolist()))
 ok('longer lines: %d games, leads, deaths, ganks and item order (one taken back)' % len(Y), len(Y) == len(W) > 20 and sum((have - want).values()) == 0 and sum((want - have).values()) <= 1)
+L = z['flow']; want = collections.Counter()
+for n in good:
+    if n % 5 == 0:
+        _, v, w, _ = F.timeline(n)
+        for i in range(8, 20, 2):
+            k = [0, 0]
+            for at, who in ((13, v), (15, w)):
+                if at <= i: k[(who - 1) // 5 ^ 1] += 1
+            want[(i, F.match(n, 'OC1')['info']['participants'][0]['win'], -250 * (n % 7), *k)] += 1
+have = collections.Counter((a[1], bool(a[3]), a[4], a[6], a[17]) for a in L.tolist()); ok('every two minutes: %d lines, lead and kills' % len(L), len(L) == 6 * len(Y) and sum((have - want).values()) == 0 and sorted(set(L[:, 0])) == list(range(len(Y))))
+T = __import__('collect').Totals(F.IDS); ev = lambda t, **k: dict(timestamp=t, type=t and k.pop('type'), **k); one = {i + 1: i for i in range(10)}
+Fr = [dict(participantFrames={str(i + 1): dict(totalGold=1000 + (i < 5) * 100, xp=500 + (i > 4) * 20) for i in range(10)}, events=[]) for _ in range(11)]
+Fr[3]['events'] = [ev(1, type='BUILDING_KILL', teamId=100, buildingType='TOWER_BUILDING', towerType='OUTER_TURRET', killerId=7), ev(1, type='ELITE_MONSTER_KILL', monsterType='DRAGON', monsterSubType='FIRE_DRAGON', killerId=2, killerTeamId=100)]
+Fr[9]['events'] = [ev(1, type='BUILDING_KILL', teamId=200, buildingType='INHIBITOR_BUILDING', killerId=0), ev(1, type='ELITE_MONSTER_KILL', monsterType='BARON_NASHOR', killerId=8), ev(1, type='ELITE_MONSTER_KILL', monsterType='DRAGON', monsterSubType='ELDER_DRAGON', killerId=1, killerTeamId=100), ev(1, type='CHAMPION_KILL', killerId=1, victimId=9, shutdownBounty=450)]
+T.flows(Fr, one, 3, True); ok('towers, dragons, elder, baron, inhibitor and shutdown go to the right side', T.flow == [[0, 8, 3, True, 500, -100] + [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0] + [0, 1] + [0] * 9, [0, 10, 3, True, 500, -100] + [1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 45] + [0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0]], T.flow)
 K = z['kit'].sum((0, 1)); ok('damage and length summed', K[0] == 10 * z['games'] and abs(K[1] / K[0] - 1700 / 60) < 1e-6 and K[2] == 4500 * z['games'] and K[3] == 7 * K[0])
 ok('never over the limit', F.bad['over'] <= 2, F.bad)
 r = go(); y = np.load(d + '/16.24-oc1.npz'); ok('second run goes on from the first: %d → %d' % (z['games'], y['games']), y['games'] > z['games'] and set(seen) <= set(y['seen'].tolist()))

@@ -4,6 +4,7 @@ Counts ranked solo games of League of Legends from Riot's official API, one regi
 
 - games and wins per champion, role, rank and pair of champions; finished items; damage, healing and control; gold at 15 minutes
 - one line per game, without its number: rank, winner, length and the ten champions. One game in five leaves a longer line: gold leads and deaths by 15 minutes, and the order of finished items
+- for those longer games also the state every two minutes: gold and experience lead, kills, towers, dragons, barons. It shows how often a trailing team still wins, and what turned the game
 - to see whether it matters how often one plays: one line per game of a sampled player, without the player: rank, result, hours since the game before, and how many games lately
 
 Player ids from the public ranked ladders are used in memory to find games. No player name, id or match history is stored or shown.

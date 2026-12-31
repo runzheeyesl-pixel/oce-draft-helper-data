@@ -81,6 +81,7 @@ class Totals:
         self.row = []                                      # a game: rank, blue won, minutes, ten champions (blue top to support, then red)
         self.early = []                                    # rank, blue won, ten champions, blue's five leads at 15, ten times deaths, ten times ganked
         self.build = []                                    # the same games: for each of the ten, boots and up to six finished items in order
+        self.flow = []                                     # the same games every two minutes: see flows()
         self.habit = []                                    # does it matter how often one plays? see habits()
         self.seen, self.games = set(), 0
 
@@ -144,8 +145,36 @@ class Totals:
             self.gold[r, champ[r]] += (1, x, x * x)
             self.gold[r, champ[5 + r]] += (1, -x, x * x)
         blue = next(bool(p['win']) for p in P if p['teamId'] == 100)
+        self.flows(F, seat, tier, blue)
         self.early.append([tier, blue] + champ + [max(-32000, min(32000, gold[r] - gold[5 + r])) for r in range(5)] + dead + ganked)
         self.build.append([[shoe[s]] + (bag[s] + [0] * 6)[:6] for s in range(10)])
+
+    def flows(self, F, seat, tier, blue):
+        """One line every two minutes from minute 8: place of the game in early, minute, rank, blue won, blue's lead in gold and experience, then for
+        blue and red: kills, outer, inner, base and nexus towers, inhibitors taken, dragons, elders, barons, heralds and grubs, gold from shutdowns / 10"""
+        n, tower = np.zeros((2, 11), int), {'OUTER_TURRET': 1, 'INNER_TURRET': 2, 'BASE_TURRET': 3, 'NEXUS_TURRET': 4}
+        for i, f in enumerate(F):
+            for e in f.get('events') or []:
+                kind = e.get('type')
+                if kind == 'CHAMPION_KILL':
+                    if e.get('killerId') in seat:
+                        s = seat[e['killerId']] // 5
+                        n[s, 0] += 1
+                        n[s, 10] += (e.get('shutdownBounty') or 0) // 10
+                elif kind == 'BUILDING_KILL' and e.get('teamId') in (100, 200):  # teamId is the side that lost it
+                    n[int(e['teamId'] == 100), 5 if 'INHIB' in str(e.get('buildingType')) else tower.get(e.get('towerType'), 1)] += 1
+                elif kind == 'ELITE_MONSTER_KILL':
+                    s = {100: 0, 200: 1}.get(e.get('killerTeamId'), seat.get(e.get('killerId'), -5) // 5)
+                    if s in (0, 1):
+                        m = e.get('monsterType')
+                        n[s, (7 if 'ELDER' in str(e.get('monsterSubType')) else 6) if m == 'DRAGON' else 8 if m == 'BARON_NASHOR' else 9] += 1
+            if i >= 8 and i % 2 == 0:
+                lead = [0, 0]
+                for k, v in f['participantFrames'].items():
+                    g = 1 if seat[int(k)] < 5 else -1
+                    lead[0] += g * v['totalGold']
+                    lead[1] += g * v.get('xp', 0)
+                self.flow.append([len(self.early), i, tier, blue] + [max(-32000, min(32000, x)) for x in lead] + n[0].tolist() + n[1].tolist())
 
     def habits(self, chain, tier):
         """chain: one player's ranked games in a row, newest first: (start, end, won, champion) in ms, None where one is missing. Each game leaves
@@ -173,6 +202,7 @@ class Totals:
         np.savez_compressed(tmp, ids=np.array(self.ids), base=self.base, vs=self.vs, duo=self.duo, gold=self.gold, games=self.games, kit=self.kit,
                             row=np.array(self.row, np.int16).reshape(-1, 13), early=np.array(self.early, np.int16).reshape(-1, 37),
                             build=np.array(self.build, np.int32).reshape(-1, 10, 7), habit=np.array(self.habit, np.int16).reshape(-1, 7),
+                            flow=np.array(self.flow, np.int32).reshape(-1, 28),
                             item_k=np.array(K, np.int32).reshape(-1, 4), item_n=np.array([self.item[k] for k in K], np.int64), seen=np.array(sorted(self.seen), np.int64))
         os.replace(tmp, path)
 
@@ -191,6 +221,8 @@ class Totals:
             row, early = z['row'], z['early']
             row[:, 3:], early[:, 2:12] = m[row[:, 3:]], m[early[:, 2:12]]
             t.row, t.early, t.build, t.habit = row.tolist(), early.tolist(), z['build'].tolist(), z['habit'].tolist()
+        if 'flow' in z.files:
+            t.flow = z['flow'].tolist()
         t.seen, t.games = set(z['seen'].tolist()), int(z['games'])
         return t
 
