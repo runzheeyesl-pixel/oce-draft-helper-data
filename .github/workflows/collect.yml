@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       hours:
-        description: How long to count
+        description: Hours of counting
         default: '5.4'
 concurrency:
   group: collect
@@ -43,3 +43,29 @@ jobs:
           cd totals && git init -q -b t && git add -A
           git -c user.name=collector -c user.email=collector@users.noreply.github.com commit -qm "Totals for ${{ matrix.region }}"
           git push -qf "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" t:refs/heads/totals-${{ matrix.region }}
+  publish:   # turns the totals into the numbers of the site, which reads them from the branch "site"
+    needs: collect
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install numpy scipy
+      - name: Get the totals of all regions
+        run: |
+          for r in oc1 kr euw1 na1; do
+            if git fetch --depth 1 origin totals-$r; then mkdir -p totals/$r && git archive FETCH_HEAD | tar -x -C totals/$r; fi
+          done
+      - name: Work out the numbers of the site
+        run: python official.py totals out
+      - name: Keep them on a branch of their own, without history
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          test -f out/rift.json || exit 0
+          cd out && git init -q -b s && git add -A
+          git -c user.name=collector -c user.email=collector@users.noreply.github.com commit -qm "Numbers for the site"
+          git push -qf "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" s:refs/heads/site
